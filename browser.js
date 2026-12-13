@@ -41,8 +41,15 @@ function start(dataDir) {
     if (!available()) return bad(new Error('No Chrome on this server'));
     // Fresh profile in /tmp each launch: a profile left on the persistent disk by an old container is locked and makes Chrome quit.
     const prof = profDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'aria-chrome-'));
+    // Never run the browser as root: if the server runs as root, drop Chromium to the unprivileged
+    // 'node' user (uid 1000 in the Node images), so a compromised page cannot act as root.
+    const opts = { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, HOME: prof } };
+    if (process.getuid && process.getuid() === 0) {
+      const uid = +(process.env.CHROME_UID || 1000);
+      fs.chownSync(prof, uid, uid); Object.assign(opts, { uid, gid: uid });
+    }
     proc = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-first-run', '--no-default-browser-check',
-      '--remote-debugging-port=0', '--window-size=1280,900', '--lang=en-GB', `--user-data-dir=${prof}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+      '--remote-debugging-port=0', '--window-size=1280,900', '--lang=en-GB', `--user-data-dir=${prof}`, 'about:blank'], opts);
     let buf = '', done = false;
     const timer = setTimeout(() => { if (!done) { done = true; bad(new Error('Chrome did not start')); stop(); } }, 20000);
     proc.stderr.on('data', d => {

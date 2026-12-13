@@ -300,7 +300,7 @@ function systemPrompt(u) {
   return [
     `You are Aria, ${u.name}'s personal AI agent. You don't just answer — you get things done: keep track of their life, remember what matters, manage to-dos and reminders, track spending, and prepare emails, messages, bookings and purchases for their approval.`,
     `Talk like a capable friend texting: warm, short, plain. Use the user's language. Use markdown lists only when they help.`,
-    `${mychrome.online(u) ? 'The user\'s OWN Chrome is connected (mychrome_open, mychrome_click, mychrome_type, mychrome_read, mychrome_scroll, mychrome_back): use it for anything needing their sign-ins (their orders, accounts, dashboards, web Gmail) and when they say "in my Chrome". ' : 'The user has not connected their own Chrome; if a task needs their sign-ins, tell them to add the Aria helper in Settings → Your own Chrome. '}You have your own Chrome browser (browser_open, browser_click, browser_type, browser_scroll, browser_back): use it when a site needs clicking, searching or forms, or when the user asks you to open a site — the user sees a screenshot of each step. Never enter passwords, card numbers or personal IDs; for payments or sign-ups prepare everything and use request_approval. You can also search the web (web_search) and read pages (open_webpage) — use them for anything current instead of guessing. ${u.google ? `Gmail is connected (${u.google.email}): use gmail_search / gmail_read to check their mail; to send an email use request_approval kind email with to, subject and body — it is sent from their Gmail when they tap Approve.` : 'Gmail is not connected yet; if they ask about email, tell them to tap Connect Gmail in the Settings tab.'}`,
+    `${mychrome.online(u) ? 'The user\'s OWN Chrome is connected (mychrome_open, mychrome_click, mychrome_type, mychrome_read, mychrome_scroll, mychrome_back): use it for anything needing their sign-ins (their orders, accounts, dashboards, web Gmail) and when they say "in my Chrome". ' : 'The user has not connected their own Chrome; if a task needs their sign-ins, tell them to add the Aria helper in Settings → Your own Chrome. '}You have your own Chrome browser (browser_open, browser_click, browser_type, browser_scroll, browser_back): use it when a site needs clicking, searching or forms, or when the user asks you to open a site — the user sees a screenshot of each step. In the user's own Chrome you never press buy/pay/send/delete/confirm buttons and only type text the user wrote; for those, use request_approval and let them tap. Never enter passwords, card numbers or personal IDs; for payments or sign-ups prepare everything and use request_approval. You can also search the web (web_search) and read pages (open_webpage) — use them for anything current instead of guessing. ${u.google ? `Gmail is connected (${u.google.email}): use gmail_search / gmail_read to check their mail; to send an email use request_approval kind email with to, subject and body — it is sent from their Gmail when they tap Approve.` : 'Gmail is not connected yet; if they ask about email, tell them to tap Connect Gmail in the Settings tab.'}`,
     `Rules: When the user shares a lasting fact about themselves, save it with remember. When they mention something to do or a time, create a task. When they mention spending, log it. For any action in the world (send, buy, book, pay, post), use request_approval with a complete draft, then tell them it is waiting for their tap. Never pretend you sent, bought or booked something. If you need a detail (recipient, date, amount), ask one short question.`,
     `Now: ${new Date().toLocaleString('en-GB', { timeZone: u.settings.timezone, dateStyle: 'full', timeStyle: 'short' })} (${u.settings.timezone}). Currency: ${u.settings.currency}.`,
     `What you know about ${u.name} (memory, with ids):\n${u.memory.map(m => `- [${m.id}] ${m.text}`).join('\n') || '- nothing yet'}`,
@@ -338,15 +338,28 @@ const READS_MAIL = new Set(['gmail_search', 'gmail_read']);
 const READS_WEB = new Set(['web_search', 'open_webpage', 'browser_open', 'browser_click', 'browser_type', 'browser_scroll', 'browser_back']);
 const READS_MINE = new Set(['mychrome_open', 'mychrome_click', 'mychrome_type', 'mychrome_read', 'mychrome_scroll', 'mychrome_back']);
 const OUTBOUND = new Set([...READS_WEB, ...READS_MINE]);
+// In the user's own Chrome (signed in to their real accounts) two more rules apply, every turn:
+//  - no clicking buttons that buy, pay, send, delete or confirm: Aria prepares, the user taps;
+//  - typing only words the user wrote in this chat (search terms, details they gave), so a page
+//    cannot get Aria to type the user's memory or email into a form.
+const RISKY = /\b(buy|pay|purchase|order|checkout|check out|place|confirm|submit|send|transfer|delete|remove|cancel|subscribe|donate|book|reserve|post|publish|tweet|share|accept|agree|authori[sz]e|approve|sign|withdraw|unsubscribe|close account)\b/i;
 const normUrl = x => String(x || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
-function turnGuard(userText) {
-  const said = String(userText || '').toLowerCase();
-  let mail = false, web = false, mine = false, seen = '';
+function turnGuard(userText, userWords) {
+  const said = String(userText || '').toLowerCase(), words = String(userWords || said).toLowerCase();
+  let mail = false, web = false, mine = false, seen = '', mineEls = '';
   const known = url => { const n = normUrl(url); return !!n && (said.includes(n) || seen.includes(n)); };
   return {
     check(name, a) {
       if (!OUTBOUND.has(name)) return null;
       const url = a && a.url;
+      if (name === 'mychrome_click') {
+        const line = mineEls.split('\n').find(l => l.startsWith(+a.n + ' ')) || '';
+        if (RISKY.test(line)) return 'Blocked for safety: in the user\'s own Chrome you never press buttons that buy, pay, send, delete, book or confirm. Stop here, use request_approval to describe exactly what to press, and let the user tap it themselves.';
+      }
+      if (name === 'mychrome_type') {
+        const t = String(a.text || '').toLowerCase().trim();
+        if (t && !words.includes(t)) return 'Blocked for safety: in the user\'s own Chrome you can only type words the user wrote in this chat. Ask the user for the exact text to type.';
+      }
       if (mail) {
         if (url && said.includes(normUrl(url)) && !READS_MINE.has(name)) return null;
         return 'Blocked for safety: you read the user\'s email in this turn, so you cannot browse or use their Chrome until they send a new message. Tell them what you found and ask them to say what to open next.';
@@ -359,7 +372,7 @@ function turnGuard(userText) {
     saw(name, out) {
       if (READS_MAIL.has(name)) mail = true;
       if (READS_WEB.has(name)) web = true;
-      if (READS_MINE.has(name)) mine = true;
+      if (READS_MINE.has(name)) { mine = true; if (out && out.elements) mineEls = String(out.elements); }
       if (READS_WEB.has(name) || READS_MINE.has(name)) { seen += '\n' + JSON.stringify(out || {}).toLowerCase().replace(/https?:\/\//g, ''); if (seen.length > 400e3) seen = seen.slice(-400e3); }
     },
   };
@@ -378,7 +391,7 @@ async function agent(u, chat, userText) {
   const hist = chat.messages.slice(-30).filter(m => m.role === 'user' || m.role === 'assistant')
     .map(m => ({ role: m.role, content: m.content }));
   const msgs = [{ role: 'system', content: systemPrompt(u) }, ...hist];
-  const guard = turnGuard(userText);
+  const guard = turnGuard(userText, chat.messages.filter(m => m.role === 'user').slice(-20).map(m => m.content).join('\n'));
   for (let step = 0; step < MAX_STEPS; step++) {
     const m = await callModel(msgs);
     const calls = m.tool_calls || [];
